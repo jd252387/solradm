@@ -8,6 +8,7 @@ import typer
 
 from solradm.api.models import Collection, Replica, Shard
 from solradm.api.utils import send_request
+from solradm.commands.collections.data_import import Command, command
 from solradm.commands.collections.subapp import app
 from solradm.commands.filters.shard_utils import (
     matches_shard_name,
@@ -98,7 +99,7 @@ async def abort_reindex(
             await send_request(
                 leader.base_url,
                 dataimport_path,
-                params={"command": "abort", "wt": "json"},
+                params=command(Command.ABORT),
             )
             rich.print(f"[success]✅  Aborted reindex on shard {shard_name}")
         except Exception as e:

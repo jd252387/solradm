@@ -140,17 +140,36 @@ Execute a Lucene query and pretty‑print the results. Requests target coordinat
 - `--param` – repeatable arbitrary query parameter of the form `name=value`.
 - `--debug` – include the debug section from Solr in the output.
 
-### `reindex --source <collection> --target <collection> [--source-context <ctx>] [--handler <path>] [--fq <query>] [--commit] [--optimize] (--shards <spec> | --all)`
-Reindex documents from one collection into another using the DataImportHandler. You must specify either `--shards` to target specific source shards or `--all` to reindex every shard from the source collection. The `--shards` option uses the shard number syntax (for example `1,3-5,2+3-7,+4-16`).
+### `reindex --source <collection> --target <collection> [--source-context <ctx> | --source-parquet <glob>] [--target-context <ctx>[,<ctx>...]] [--handler <path>] [--fq <query>] [--commit] [--optimize] (--shards <spec> | --all)`
+Reindex documents into one or more target collections using the DataImportHandler, reading from a source collection or from Parquet files. You must specify either `--shards` to target specific source shards or `--all` to reindex every shard from the source collection. The `--shards` option uses the shard number syntax (for example `1,3-5,2+3-7,+4-16`). With several target contexts the targets are filled at the same time and shown together.
 - `--source` – collection to read from.
 - `--target` – collection to write to.
 - `--source-context` – optional context in which the source collection resides.
+- `--target-context` – context of the target collection; comma separated for several targets (for example `control,version`).
+- `--source-parquet` – read Parquet files (local path or `s3://` glob) instead of a collection. `{collection}` is replaced by the source collection and `{latest}` by the newest complete run written by `export-parquet`.
+- `--source-where` – with `--source-parquet`, an SQL condition on the Parquet columns (the counterpart of `--fq`).
+- `--source-partitions` – with `--source-parquet`, how many file groups to import, like source shards (default 2).
 - `--handler` – path of the DataImportHandler, default `/dataimport`.
 - `--fq` – repeatable filter query passed to the handler.
 - `--shards, --source-shard` – limit reindexing to specific shards using shard number ranges, sequences, and lists (required unless `--all` is supplied).
 - `--all` – reindex every source shard.
-- `--commit` – request commit=true in full-import (default false).
+- `--commit` – request commit=true in full-import (default false); afterwards the target's root document count is compared with the number written.
 - `--optimize` – request optimize=true in full-import (default false).
+- `--max-docs`, `--readers`, `--writers`, `--batch-size`, `--retries`, `--mode strict|lenient` – settings of the multi-threaded data import handler, ignored by the classic DIH: at most this many root documents (split across source shards by size), threads per import, documents per update request, attempts per request, and whether rejected batches are split down to the bad documents (`strict`) or fail whole (`lenient`).
+- `--yes, -y` – start without asking for confirmation.
+- `--no-ui` – print progress lines instead of the interactive view.
+- `--failed-ids-dir` – where `failed-ids-<target>-<collection>.txt` is written when documents are rejected (default the current directory).
+
+### `export-parquet <collection>... --to <prefix> [--per-shard <n>] [--fq <query>] [--context <ctx> | --zk <hosts>] [--replica-types <types>] [--files <n>] [--row-group-size <n>]`
+Write a stable sample of each collection, or all of it, to Parquet for `reindex --source-parquet`. Every shard is read on one replica with `distrib=false`, so the load on the cluster stays small. Each run writes `<prefix>/<UTC run id>/_bucket=N/data_0.parquet` and a `_SUCCESS` marker last. Needs the `parquet` extra (`pip install 'solradm[parquet]'`); DuckDB statements such as S3 credentials go under `parquet.duckdb_init` in the settings file.
+- `<collection>...` – collections to export.
+- `--to` – destination prefix, local or `s3://`; `{collection}` is replaced by each collection name.
+- `--per-shard` – root documents to take from each shard, the same pseudo-random subset on every run; `0` exports everything (default 1000).
+- `--fq` – repeatable filter query applied before sampling.
+- `--context` / `--zk` – where to read from (default the current context).
+- `--replica-types` – replica types to read from, most preferred first (default `PULL,TLOG,NRT`).
+- `--files` – Parquet files per run; readers split work by file (default 16).
+- `--row-group-size` – rows per Parquet row group (default 10000).
 
 ### `abort-reindex --collection <collection> [--handler <path>] (--shards <spec> | --all)`
 Abort a running reindex operation on a collection using the DataImportHandler. You must specify either `--shards` to target specific shards or `--all` to abort reindex on every shard in the collection.
