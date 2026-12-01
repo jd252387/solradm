@@ -37,8 +37,8 @@ fine. Vendoring keeps us on the latest Typer with no extra dependency.
 
 **Key patterns**:
 - **Filters**: dataclasses with `field(metadata={"typer_option": ...})`, injected via `@with_cluster_state(FilterA, FilterB)` (defined in `commands/filters/utils.py`). Implement the `Filter` ABC (`init()`, `apply()`, optional `describe()`). See `collection_name_filter.py` for the canonical example.
-- **Collections subapp split**: `commands/collections/subapp.py` owns the shared `app`; command modules (`lifecycle`, `maintenance`, `query`, `data_io`, `reindex`, `abort_reindex`, `kill`, `export_state`) import that `app` and register their commands on it, and `__init__.py` imports all of them to wire it up. Follow this pattern when adding `coll` commands — a module missing from `__init__.py`'s import list is silently unregistered. `commands/rt/` uses the same split (`rt/subapp.py`).
-- **Reindex engine**: `commands/collections/reindex_engine.py` (shard-level orchestration) with `reindex_ui.py` for live progress; the heaviest subsystem.
+- **Collections subapp split**: `commands/collections/subapp.py` owns the shared `app`; command modules (`lifecycle`, `maintenance`, `query`, `data_io`, `reindex`, `abort_reindex`, `parquet_export`, `kill`, `export_state`) import that `app` and register their commands on it, and `__init__.py` imports all of them to wire it up. Follow this pattern when adding `coll` commands — a module missing from `__init__.py`'s import list is silently unregistered. `commands/rt/` uses the same split (`rt/subapp.py`).
+- **Reindex engine**: `commands/collections/reindex_engine.py` (shard-level orchestration) with `reindex_ui.py` for live progress; the heaviest subsystem. `data_import.py` holds the DIH command, parameter and response names; `parquet_source.py` turns a Parquet glob into file-group "shards" for the engine.
 - **Async commands**: vendored `AsyncTyper` (`solradm.async_typer`) + `@app.command()`, which auto-detects coroutine functions. The session is closed in `main.py`'s finally block.
 - **Task rendering**: `MetaTask`/`MultiMetaTask` (`tasks/`) with `MultiTaskTable` (`renderers/`) for bulk operations with live progress.
 - **Dry run**: `@with_dry_run` decorator before `@with_cluster_state`; sets `api_utils.is_dry_run` globally.
@@ -66,6 +66,7 @@ sa
 │   ├── import              data_io.py (import_documents)
 │   ├── reindex             reindex.py (launches reindex_engine.py + reindex_ui.py TUI)
 │   ├── abort-reindex       abort_reindex.py
+│   ├── export-parquet      parquet_export.py (sample collections to Parquet for reindex --source-parquet)
 │   ├── kill                kill.py — delete the K8s pods hosting selected cores
 │   └── export-state        export_state.py — write selected cores to a file (-o field list)
 │

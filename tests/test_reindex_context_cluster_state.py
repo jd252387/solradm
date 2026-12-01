@@ -73,18 +73,31 @@ def test_reindex_skips_current_cluster_state_fetch_when_both_contexts_set(monkey
     monkeypatch.setattr(reindex, "_detect_busy_shards", lambda leaders, handler: asyncio.sleep(0, result=[]))
     monkeypatch.setattr(reindex, "_prompt_launch_when_idle", lambda: None)
 
+    engine_module = importlib.import_module("solradm.commands.collections.reindex_engine")
+
     class FakeEngine:
         def __init__(self, shard_map, leaders, config):
             self.shard_map = shard_map
             self.leaders = leaders
             self.config = config
+            self.name = config.label or config.target_collection
+            self.target_collection = config.target_collection
+            self.failed_ids = []
 
         def get_summary(self):
-            return type("Summary", (), {"failures": [], "failed_targets": 0, "completed_targets": 1, "total_docs_processed": 0})()
+            return engine_module.ReindexSummary(
+                total_targets=1,
+                completed_targets=1,
+                failed_targets=0,
+                running_targets=0,
+                pending_targets=0,
+                total_docs_processed=0,
+                failures=[],
+            )
 
     class FakeApp:
-        def __init__(self, engine):
-            self.engine = engine
+        def __init__(self, *, engines):
+            self.engines = engines
 
         async def run_async(self):
             return None
@@ -111,5 +124,17 @@ def test_reindex_skips_current_cluster_state_fetch_when_both_contexts_set(monkey
             timeout=300,
             commit=False,
             optimize=False,
+            source_parquet=None,
+            source_where=None,
+            source_partitions=2,
+            max_docs=None,
+            readers=None,
+            writers=None,
+            batch_size=None,
+            retries=None,
+            mode=None,
+            yes=False,
+            no_ui=False,
+            failed_ids_dir=tmp_path,
         )
     )

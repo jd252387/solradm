@@ -6,7 +6,8 @@ from . import (
     lifecycle,
     list_collections,
     maintenance,
+    parquet_export,
     query,
     reindex,
 )
-from .subapp import app
+from .subapp import app

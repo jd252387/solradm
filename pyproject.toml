@@ -21,6 +21,9 @@ dependencies = [
     "pyasn1-modules>=0.4.2",
 ]
 
+[project.optional-dependencies]
+parquet = ["duckdb>=2.0"]
+
 [project.scripts]
 solradm = "solradm.main:run"
 sa = "solradm.main:run"
