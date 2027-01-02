@@ -140,25 +140,99 @@ Execute a Lucene query and pretty‑print the results. Requests target coordinat
 - `--param` – repeatable arbitrary query parameter of the form `name=value`.
 - `--debug` – include the debug section from Solr in the output.
 
-### `reindex --source <collection> --target <collection> [--source-context <ctx> | --source-parquet <glob>] [--target-context <ctx>[,<ctx>...]] [--handler <path>] [--fq <query>] [--commit] [--optimize] (--shards <spec> | --all)`
-Reindex documents into one or more target collections using the DataImportHandler, reading from a source collection or from Parquet files. You must specify either `--shards` to target specific source shards or `--all` to reindex every shard from the source collection. The `--shards` option uses the shard number syntax (for example `1,3-5,2+3-7,+4-16`). With several target contexts the targets are filled at the same time and shown together.
-- `--source` – collection to read from.
-- `--target` – collection to write to.
-- `--source-context` – optional context in which the source collection resides.
-- `--target-context` – context of the target collection; comma separated for several targets (for example `control,version`).
-- `--source-parquet` – read Parquet files (local path or `s3://` glob) instead of a collection. `{collection}` is replaced by the source collection and `{latest}` by the newest complete run written by `export-parquet`.
-- `--source-where` – with `--source-parquet`, an SQL condition on the Parquet columns (the counterpart of `--fq`).
-- `--source-partitions` – with `--source-parquet`, how many file groups to import, like source shards (default 2).
-- `--handler` – path of the DataImportHandler, default `/dataimport`.
-- `--fq` – repeatable filter query passed to the handler.
-- `--shards, --source-shard` – limit reindexing to specific shards using shard number ranges, sequences, and lists (required unless `--all` is supplied).
-- `--all` – reindex every source shard.
-- `--commit` – request commit=true in full-import (default false); afterwards the target's root document count is compared with the number written.
-- `--optimize` – request optimize=true in full-import (default false).
-- `--max-docs`, `--readers`, `--writers`, `--batch-size`, `--retries`, `--mode strict|lenient` – settings of the multi-threaded data import handler, ignored by the classic DIH: at most this many root documents (split across source shards by size), threads per import, documents per update request, attempts per request, and whether rejected batches are split down to the bad documents (`strict`) or fail whole (`lenient`).
-- `--yes, -y` – start without asking for confirmation.
-- `--no-ui` – print progress lines instead of the interactive view.
-- `--failed-ids-dir` – where `failed-ids-<target>-<collection>.txt` is written when documents are rejected (default the current directory).
+### `reindex --target <collection> [source options] (--all | --shards <spec>)`
+
+Reindex a Solr collection, a single core or Parquet files with the target collection's
+[DataImportHandler](https://github.com/yonistern0912/solr/blob/custom/10.1.0/solr/modules/data-import/README.md).
+Enable the `data-import` module on each target node and register the handler in the
+target configset. The default path is `/dataimport`. Use `--handler` for a different path.
+
+Stream flat documents, read a stored field and create named children with jq.
+
+```sh
+sa coll reindex --source products --target nested --all \
+  --qt /export --fl id,price_i,note_t --include-stored-fields \
+  --fq 'price_i:[5 TO *]' --fq 'price_i:[* TO 29]' \
+  --mapping '{id, title_s: .note_t, items: [
+    {id: (.id + "!a"), cost_i: .price_i},
+    {id: (.id + "!b"), cost_i: (.price_i * 2)}]}' --commit
+```
+
+Read the resulting trees and flatten each one into a single document.
+
+```sh
+sa coll reindex --source nested --target flat --all --source-nested \
+  --mapping '{id, title_s, total_i: ([.items[].cost_i] | add)}' --commit
+```
+
+#### Choose a source
+
+- `--source <collection> --all` runs one job per target on the same cluster. The handler
+  reads every active source shard using `sourceCollection`. Use distinct, concrete collection names.
+- `--shards` (alias `--source-shard`) selects source shards or Parquet groups by number,
+  for example `1,3-5,2+3-7,+4-16`. Selected shards, remote collections and `--per-shard`
+  use one core URL per shard. Use `--source-context` or `--source-zk` to select another cluster.
+- `--source-url https://host:8983/solr/products_shard1_replica_n1` reads a single core.
+  Omit `--source` and `--shards`. This mode also works without `--all`.
+  The target must allow the source host in Solr's `allowUrls` or recognize it as a live node.
+  Collection mode does not forward credentials. For authenticated sources use HTTPS with
+  `--per-shard` and configured Basic auth, or an HTTPS core URL with credentials.
+  Protect ingress and Solr parameter logs. Credentials in CLI arguments can appear in shell history.
+- `--source-parquet` takes an absolute path accessible to Solr or an S3 glob.
+  `{collection}` expands to `--source`. The CLI resolves `{latest}` once to the newest
+  completed run and reuses it for all jobs. `--source-partitions` divides files into
+  numbered groups (default 2). Configure `where` and `duckdb.init` in trusted handler
+  settings. The handler rejects request-time SQL, including the old `--source-where` option.
+
+```sh
+sa coll reindex --source products --target catalog --all \
+  --source-parquet 's3://reindex/{collection}/{latest}/*/*.parquet' \
+  --source-partitions 4 --mapping-file transform.jq --commit --no-ui
+```
+
+#### Read and map documents
+
+- `--qt /select` uses a cursor by default. `--source-nested` reads roots and their children.
+  Use `--no-source-nested` for a flat source when the target has `_nest_path_`.
+  If omitted, the handler infers nesting from the target schema in cursor mode.
+- `--qt /export` streams JavaBin and requires explicit comma-separated field names in `--fl`.
+  It reads individual documents, including children unless filtered. Sort fields need
+  single-valued DocValues. Solr 10.1 supports `--include-stored-fields` with this handler.
+- `--query` (alias `--q`) defaults to `*:*`. Repeat `--fq` to preserve commas within a filter,
+  or use `--fqs` for comma-separated filters. These options apply to Solr sources.
+- `--fl` defaults to `*` for cursors. Include every field the mapping needs.
+  `--sort` defaults to the source key ascending. Custom cursor sorts must include that key.
+  Set `--source-unique-key` when it differs from the target key.
+- Use `--mapping` for inline jq or `--mapping-file` for a local UTF-8 file. Solr evaluates
+  jq 1.6 once per input root, including Parquet rows. Each output must be an object with
+  a stable, distinct target key. Use `select` to filter or a generator to emit multiple
+  roots. Named child documents require a nested target schema with `_root_` and `_nest_path_`.
+  Omit both mapping options for a direct copy or the handler's configured mapping.
+
+#### Run and monitor
+
+- `--target-context` or `--target-zk` accepts comma-separated targets that run concurrently.
+  All commands for a job go to the same receiving core.
+- **`--clean` deletes all documents in each target and commits before reading**, even for
+  a subset of the source. A later read or write error can leave the target incomplete.
+  With multiple jobs, the first job cleans once and finishes before the rest start.
+  `--commit` requests one final hard commit per target and compares the root count with
+  the number written. `--optimize` runs a final optimize through Solr's update endpoint.
+- `--max-docs` limits input roots before mapping. Separate Solr jobs divide the limit
+  by shard size and Parquet jobs divide it evenly. `--delta-import` is a handler alias
+  for a full import and applies no extra time filter.
+- `--readers` and `--writers` control threads per job (1–256 each). Extra readers can
+  hash-partition a shard, which requires DocValues on the source key. `--rows` controls
+  input pages or stream buffers and `--batch-size` controls output roots per update
+  (1–100000 each). `--timeout` sets the source HTTP timeout in seconds.
+- `--retries` allows 0–100 retries on transient failures. `--mode strict` isolates rejected
+  rows by splitting batches. `--mode lenient` reports the whole rejected batch.
+- `--yes` (`-y`) skips confirmation. `--no-ui` prints progress lines. Fetched and expected
+  counts describe input roots. Written and failed counts describe outputs. Totals may
+  grow as readers report their partitions.
+- The command exits unsuccessfully on aborted, failed or incomplete imports and rejected
+  documents. `--failed-ids-dir` chooses the directory for `failed-ids-<target>-<collection>.txt`
+  (default current directory). The handler keeps up to 100,000 rejected IDs and reasons per job.
 
 ### `export-parquet <collection>... --to <prefix> [--per-shard <n>] [--fq <query>] [--context <ctx> | --zk <hosts>] [--replica-types <types>] [--files <n>] [--row-group-size <n>]`
 Write a stable sample of each collection, or all of it, to Parquet for `reindex --source-parquet`. Every shard is read on one replica with `distrib=false`, so the load on the cluster stays small. Each run writes `<prefix>/<UTC run id>/_bucket=N/data_0.parquet` and a `_SUCCESS` marker last. Needs the `parquet` extra (`pip install 'solradm[parquet]'`); DuckDB statements such as S3 credentials go under `parquet.duckdb_init` in the settings file.
@@ -172,7 +246,7 @@ Write a stable sample of each collection, or all of it, to Parquet for `reindex 
 - `--row-group-size` – rows per Parquet row group (default 10000).
 
 ### `abort-reindex --collection <collection> [--handler <path>] (--shards <spec> | --all)`
-Abort a running reindex operation on a collection using the DataImportHandler. You must specify either `--shards` to target specific shards or `--all` to abort reindex on every shard in the collection.
+Send an abort request to the DataImportHandler on each selected target leader core. Use `--all` to cover all running jobs. Solr retains updates it already accepted.
 - `--collection, -c` – collection to abort reindex on.
 - `--handler` – path of the DataImportHandler, default `/dataimport`.
 - `--shards` – limit abort to specific shards using shard number ranges, sequences, and lists (required unless `--all` is supplied).

@@ -1,10 +1,11 @@
 import asyncio
 
-from solradm.api.models import Replica, Shard
-from solradm.commands.collections.reindex_engine import ReindexConfig, ReindexEngine
+import pytest
 
 
-def _source_shard() -> Shard:
+def _source_shard():
+    from solradm.api.models import Replica, Shard
+
     return Shard(
         name="shard1",
         range="80000000-ffffffff",
@@ -23,7 +24,9 @@ def _source_shard() -> Shard:
     )
 
 
-def _target_leader() -> Replica:
+def _target_leader():
+    from solradm.api.models import Replica
+
     return Replica(
         name="target_replica",
         core="target_core",
@@ -36,7 +39,9 @@ def _target_leader() -> Replica:
     )
 
 
-def _build_engine(rows: int | None, commit: bool = False, optimize: bool = False) -> ReindexEngine:
+def _build_engine(rows: int | None, commit: bool = False, optimize: bool = False):
+    from solradm.commands.collections.reindex_engine import ReindexConfig, ReindexEngine
+
     shard = _source_shard()
     shard_map = {"target_shard1": [shard]}
     leaders = {"target_shard1": _target_leader()}
@@ -56,87 +61,35 @@ def _build_engine(rows: int | None, commit: bool = False, optimize: bool = False
     return ReindexEngine(shard_map, leaders, config)
 
 
-def test_reindex_sends_rows_when_specified(monkeypatch):
-    engine = _build_engine(rows=2000)
-    captured_full_import_params = {}
+@pytest.mark.parametrize("rows", [None, 2000])
+@pytest.mark.parametrize("commit, optimize", [(False, False), (True, False), (True, True)])
+def test_reindex_optional_rows_and_final_updates(monkeypatch, rows, commit, optimize):
+    engine = _build_engine(rows=rows, commit=commit, optimize=optimize)
+    imports, updates = [], []
 
-    async def fake_send_request(base_url, path, params):
-        if params.get("q") == "*:*":
-            return {"response": {"numFound": 1}}
-        if params.get("command") == "full-import":
-            captured_full_import_params.update(params)
+    async def fake_send_request(base_url, path, *, params=None, method="GET", form_body=None, json_body=None):
+        if path == "/target_collection/update":
+            assert method == "POST"
+            updates.append(json_body)
+            return {}
+        assert path == "/target_core/dataimport"
+        if form_body:
+            assert method == "POST" and params is None
+            assert form_body["command"] == "full-import"
+            imports.append(form_body)
             return {"status": "busy"}
-        if params.get("command") == "status":
-            return {"status": "idle", "statusMessages": {}}
-        raise AssertionError(f"unexpected request params: {params}")
+        assert params["command"] == "status"
+        return {"status": "idle", "statusMessages": {}}
 
     monkeypatch.setattr("solradm.commands.collections.reindex_engine.send_request", fake_send_request)
-
     asyncio.run(engine.run())
 
-    assert captured_full_import_params["rows"] == 2000
-
-
-def test_reindex_omits_rows_when_not_specified(monkeypatch):
-    engine = _build_engine(rows=None)
-    captured_full_import_params = {}
-
-    async def fake_send_request(base_url, path, params):
-        if params.get("q") == "*:*":
-            return {"response": {"numFound": 1}}
-        if params.get("command") == "full-import":
-            captured_full_import_params.update(params)
-            return {"status": "busy"}
-        if params.get("command") == "status":
-            return {"status": "idle", "statusMessages": {}}
-        raise AssertionError(f"unexpected request params: {params}")
-
-    monkeypatch.setattr("solradm.commands.collections.reindex_engine.send_request", fake_send_request)
-
-    asyncio.run(engine.run())
-
-    assert "rows" not in captured_full_import_params
-
-
-def test_reindex_uses_commit_and_optimize_flags(monkeypatch):
-    engine = _build_engine(rows=100, commit=True, optimize=True)
-    captured_full_import_params = {}
-
-    async def fake_send_request(base_url, path, params):
-        if params.get("q") == "*:*":
-            return {"response": {"numFound": 1}}
-        if params.get("command") == "full-import":
-            captured_full_import_params.update(params)
-            return {"status": "busy"}
-        if params.get("command") == "status":
-            return {"status": "idle", "statusMessages": {}}
-        raise AssertionError(f"unexpected request params: {params}")
-
-    monkeypatch.setattr("solradm.commands.collections.reindex_engine.send_request", fake_send_request)
-
-    asyncio.run(engine.run())
-
-    assert captured_full_import_params["commit"] == "true"
-    assert captured_full_import_params["optimize"] == "true"
-
-
-def test_reindex_defaults_commit_and_optimize_to_false(monkeypatch):
-    engine = _build_engine(rows=100)
-    captured_full_import_params = {}
-
-    async def fake_send_request(base_url, path, params):
-        if params.get("q") == "*:*":
-            return {"response": {"numFound": 1}}
-        if params.get("command") == "full-import":
-            captured_full_import_params.update(params)
-            return {"status": "busy"}
-        if params.get("command") == "status":
-            return {"status": "idle", "statusMessages": {}}
-        raise AssertionError(f"unexpected request params: {params}")
-
-    monkeypatch.setattr("solradm.commands.collections.reindex_engine.send_request", fake_send_request)
-
-    asyncio.run(engine.run())
-
-    assert captured_full_import_params["commit"] == "false"
-    assert captured_full_import_params["optimize"] == "false"
+    assert not engine.get_summary().failures
+    [request] = imports
+    if rows is None:
+        assert "rows" not in request
+    else:
+        assert request["rows"] == rows
+    assert request["commit"] == str(commit and not optimize).lower()
+    assert "optimize" not in request
+    assert updates == ([{"optimize": {}}] if optimize else [])

@@ -87,7 +87,7 @@ async def abort_reindex(
         raise typer.Exit(1)
 
     leaders = _leaders_by_shard(target_shards)
-    dataimport_path = f"/{collection}{handler}"
+    handler = "/" + handler.lstrip("/")
 
     async def abort_shard(shard_name: str) -> None:
         leader = leaders.get(shard_name)
@@ -98,7 +98,7 @@ async def abort_reindex(
         try:
             await send_request(
                 leader.base_url,
-                dataimport_path,
+                f"/{leader.core}{handler}",
                 params=command(Command.ABORT),
             )
             rich.print(f"[success]✅  Aborted reindex on shard {shard_name}")
