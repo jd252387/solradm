@@ -62,6 +62,7 @@ async def send_request(
     json_body: Any | None = None,
     check_response_header: bool = True,
     return_raw: bool = False,
+    form_body: dict | None = None,
 ) -> Any | RawResponse:
     if dry_run_override is not None:
         if dry_run_override:
@@ -70,13 +71,18 @@ async def send_request(
         if is_dry_run:
             return dry_output
 
-    url = urljoin(get_host_with_scheme(host, "http"), "/solr" + endpoint)
+    scheme = "https" if host.lower().startswith("https://") else "http"
+    url = urljoin(get_host_with_scheme(host, scheme), "/solr" + endpoint)
     if log_requests:
         rich.print(f"[text]Requesting {method} {url} params={params}")
     try:
         session = get_session()
         if method.upper() == "POST":
-            resp = await session.post(url, params=params, json=json_body)
+            # Keep long jq expressions and source credentials out of URLs and request logs.
+            if form_body is not None:
+                resp = await session.post(url, params=params, data=form_body)
+            else:
+                resp = await session.post(url, params=params, json=json_body)
         else:
             resp = await session.get(url, params=params)
     except Exception as e:

@@ -9,9 +9,8 @@ _session: aiohttp.ClientSession | None = None
 def get_session() -> aiohttp.ClientSession:
     global _session
     if _session is None or _session.closed:
-        _session = aiohttp.ClientSession(
-            auth=BasicAuth(settings.auth.user, settings.auth.password)
-        )
+        auth = settings.get("auth")
+        _session = aiohttp.ClientSession(auth=BasicAuth(auth.user, auth.password) if auth else None)
     return _session
 
 

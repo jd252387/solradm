@@ -12,6 +12,7 @@ from textual import work
 
 from solradm.api.models import Replica
 from solradm.api.utils import send_request
+from solradm.commands.collections.data_import import Progress, Response
 from solradm.commands.collections.reindex_engine import ReindexEngine
 
 
@@ -35,12 +36,13 @@ class TargetPanel(Static):
     def update_engine(self, engine: ReindexEngine) -> None:
         summary = engine.get_summary()
         expected = summary.total_docs_expected or 0
-        fraction = summary.total_docs_processed / expected if expected else 0.0
+        fraction = summary.total_docs_fetched / expected if expected else 0.0
         self.update(
             f"[b]{engine.name}[/b]  {_bar(fraction)} "
-            f"{summary.total_docs_processed:,}/{expected:,} ({fraction:.0%})  "
+            f"{summary.progress_text}  "
             f"{summary.docs_per_second:,.0f} docs/s  ETA {_format_eta(summary.eta_seconds)}  "
-            f"failed {summary.total_docs_failed:,}  elapsed {summary.elapsed_seconds:.0f}s"
+            f"failed {summary.total_docs_failed:,}  updates {summary.update_requests:,}  "
+            f"retries {summary.retries:,}  elapsed {summary.elapsed_seconds:.0f}s"
         )
 
 
@@ -83,11 +85,9 @@ def _format_elapsed(started_at: float | None, completed_at: float | None) -> str
 def _format_progress(source_shards) -> str:
     for s in source_shards:
         if s.status == "running":
-            if s.docs_total and s.docs_total > 0:
-                pct = min(100, int(s.docs_processed / s.docs_total * 100))
-                return f"{s.docs_processed:,}/{s.docs_total:,} ({pct}%)"
-            elif s.docs_processed > 0:
-                return f"{s.docs_processed:,}"
+            if s.docs_fetched or s.docs_total:
+                total = f"/{s.docs_total:,}" if s.docs_total else ""
+                return f"{s.docs_fetched:,}{total} read, {s.docs_processed:,} written"
             return "starting..."
     return ""
 
@@ -99,10 +99,21 @@ class BusyShardState:
     status: str = "checking"
     progress: str = ""
     message: str = ""
+    elapsed_ms: int | None = None
 
 
 def _parse_busy_status(json_resp: dict) -> tuple[str, str]:
     status = str(json_resp.get("status", "")).lower()
+    progress = json_resp.get(Response.PROGRESS)
+    if progress:
+        state = progress.get(Progress.STATE)
+        fetched = progress.get(Progress.FETCHED, 0)
+        expected = progress.get(Progress.EXPECTED)
+        total = f"/{expected:,}" if expected is not None and expected >= 0 else ""
+        written = progress.get(Progress.WRITTEN, 0)
+        if status == "busy":
+            return "running", f"{fetched:,}{total} read, {written:,} written"
+        return ("done" if state == "COMPLETED" else "failed"), f"{written:,} written"
     if status != "busy":
         return "not_running", ""
 
@@ -138,7 +149,7 @@ class ReindexApp(App):
         padding: 0 1;
     }
     TargetPanel {
-        height: 1;
+        height: auto;
         padding: 0 1;
     }
     Sparkline {
@@ -160,7 +171,9 @@ class ReindexApp(App):
         self._busy_states = [BusyShardState(name=name, leader=leader) for name, leader in sorted(self._leaders.items())]
         self._busy_stop = asyncio.Event()
         self._busy_started_at: float | None = None
-        self._dataimport_handler = dataimport_handler if dataimport_handler.startswith("/") else f"/{dataimport_handler}"
+        self._dataimport_handler = (
+            dataimport_handler if dataimport_handler.startswith("/") else f"/{dataimport_handler}"
+        )
         self._col_keys: dict[str, object] = {}
         self._auto_exit_at: float | None = None
 
@@ -179,10 +192,10 @@ class ReindexApp(App):
             ("Target Shard", 20),
             ("Status", 10),
             ("Source", 20),
-            ("Progress", 28),
+            ("Progress", 40),
             ("Sources Done", 14),
             ("Elapsed", 10),
-            ("Error", 40),
+            ("Details", 48),
         ]
         for label, width in columns:
             key = table.add_column(label, width=width)
@@ -251,8 +264,19 @@ class ReindexApp(App):
                 params={"command": "status", "wt": "json"},
             )
             busy_status, shard.progress = _parse_busy_status(response)
-            shard.status = "running" if busy_status == "running" else "done"
-            shard.message = str(response.get("statusMessages", ""))[:200]
+            shard.status = "done" if busy_status == "not_running" else busy_status
+            progress = response.get(Response.PROGRESS, {})
+            shard.elapsed_ms = progress.get(Progress.ELAPSED_MS)
+            if progress:
+                shard.message = str(
+                    progress.get(Progress.ERROR)
+                    or (
+                        f"{progress.get(Progress.DOCS_PER_SECOND, 0):,} docs/s, "
+                        f"{progress.get(Progress.FAILED, 0):,} failed, {progress.get(Progress.RETRIES, 0):,} retries"
+                    )
+                )
+            else:
+                shard.message = str(response.get(Response.STATUS_MESSAGES, ""))[:200]
         except Exception as exc:
             shard.status = "failed"
             shard.progress = ""
@@ -278,10 +302,12 @@ class ReindexApp(App):
                 table.update_cell(
                     shard.name,
                     self._col_keys["Elapsed"],
-                    _format_elapsed(self._busy_started_at, None),
+                    _format_eta(shard.elapsed_ms / 1000)
+                    if shard.elapsed_ms is not None
+                    else _format_elapsed(self._busy_started_at, None),
                 )
                 if shard.message:
-                    table.update_cell(shard.name, self._col_keys["Error"], shard.message)
+                    table.update_cell(shard.name, self._col_keys["Details"], shard.message)
             return
 
         summary_bar.update_summary(self._engines)
@@ -323,7 +349,7 @@ class ReindexApp(App):
             if target.error:
                 table.update_cell(
                     row,
-                    self._col_keys["Error"],
+                    self._col_keys["Details"],
                     Text(target.error, style="red"),
                 )
 

@@ -5,14 +5,16 @@ import re
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from typing import List, Literal, Sequence
+from typing import List, Literal
 from urllib.parse import quote, urlparse, urlunparse
 
-from solradm.api.models import Collection, Replica, Shard
-from solradm.api.utils import get_host_with_scheme, send_request
+from aiohttp import ClientError
+
+from solradm.api.models import Replica, Shard
+from solradm.api.utils import send_request
 from solradm.commands.collections.data_import import (
     BUSY,
-    UNSUCCESSFUL_STATES,
+    BUSY_RESPONSE,
     Command,
     Param,
     Progress,
@@ -20,9 +22,11 @@ from solradm.commands.collections.data_import import (
     command,
 )
 from solradm.config import settings
+from solradm.exceptions.solr_exception import SolrException
 
 RATE_WINDOW_SECONDS = 5.0
 RATE_SAMPLES = 120
+ROOTS_ONLY = "-_nest_path_:*"
 
 
 @dataclass
@@ -30,6 +34,9 @@ class SourceShardState:
     name: str
     doc_count: int | None = None
     docs_processed: int = 0
+    docs_fetched: int = 0
+    retries: int = 0
+    update_requests: int = 0
     docs_total: int | None = None
     docs_failed: int = 0
     max_docs: int | None = None
@@ -74,12 +81,18 @@ class ReindexConfig:
     handler: str
     fq: list[str] | None
     rows: int | None
-    sort: str
+    sort: str | None
     qt: str
-    fl: str
-    timeout: int
+    fl: str | None
+    timeout: int | None
     commit: bool
     optimize: bool
+    query: str | None = None
+    source_nested: bool | None = None
+    source_unique_key: str | None = None
+    include_stored_fields: bool = False
+    clean: bool = False
+    command: Command = Command.FULL_IMPORT
     label: str = ""
     max_docs: int | None = None
     extra_params: dict[str, str] = field(default_factory=dict)
@@ -96,10 +109,18 @@ class ReindexSummary:
     total_docs_processed: int
     failures: list[tuple[str, str]]
     total_docs_expected: int = 0
+    total_docs_fetched: int = 0
+    retries: int = 0
+    update_requests: int = 0
     total_docs_failed: int = 0
     docs_per_second: float = 0.0
     eta_seconds: float | None = None
     elapsed_seconds: float = 0.0
+
+    @property
+    def progress_text(self) -> str:
+        total = f"/{self.total_docs_expected:,}" if self.total_docs_expected else ""
+        return f"{self.total_docs_fetched:,}{total} fetched, {self.total_docs_processed:,} written"
 
 
 def _progress(json_resp: dict) -> dict:
@@ -134,7 +155,7 @@ def _parse_status(json_resp: dict) -> tuple[int, int | None, str | None]:
 
 def _with_basic_auth(url: str) -> str:
     auth = settings.get("auth")
-    if not auth:
+    if not auth or not url.lower().startswith("https://"):
         return url
 
     user = settings.auth.user
@@ -149,34 +170,29 @@ def _with_basic_auth(url: str) -> str:
 
     encoded_user = quote(str(user), safe="")
     encoded_password = quote(str(password), safe="")
-    netloc = parsed.hostname
-    if parsed.port:
-        netloc = f"{netloc}:{parsed.port}"
-    netloc = f"{encoded_user}:{encoded_password}@{netloc}"
+    netloc = f"{encoded_user}:{encoded_password}@{parsed.netloc}"
 
     return urlunparse(parsed._replace(netloc=netloc))
 
 
-async def _get_shard_doc_count(
-    source_replica: Replica,
-    fq: List[str] | None,
-) -> int:
-    if not source_replica.base_url or not source_replica.core:
-        return 0
+async def _get_shard_doc_count(source_replica: Replica, config: ReindexConfig) -> int:
     params = {
-        "q": "*:*",
+        "q": config.query or "*:*",
         "rows": "0",
         "wt": "json",
         "distrib": "false",
     }
-    if fq:
-        params["fq"] = fq
+    filters = list(config.fq or [])
+    if config.source_nested:
+        filters.append(ROOTS_ONLY)
+    if filters:
+        params["fq"] = filters
     resp = await send_request(
         source_replica.base_url,
         f"/{source_replica.core}/select",
         params=params,
     )
-    return resp.get("response", {}).get("numFound", 0)
+    return int(resp["response"]["numFound"])
 
 
 def split_quota(total: int, counts: dict[str, int]) -> dict[str, int]:
@@ -194,10 +210,11 @@ def split_quota(total: int, counts: dict[str, int]) -> dict[str, int]:
     return quotas
 
 
-def _source_replica(shard: Shard) -> Replica | None:
-    return next((r for r in shard.replicas if r.leader), None) or next(
-        (r for r in shard.replicas if r.base_url and r.core), None
-    )
+def _source_replica(shard: Shard) -> Replica:
+    replicas = [r for r in shard.replicas if r.state == "active" and r.base_url and r.core]
+    if not replicas:
+        raise RuntimeError(f"No usable replica found for source shard {shard.name}")
+    return next((r for r in replicas if r.leader), replicas[0])
 
 
 class ReindexEngine:
@@ -211,11 +228,11 @@ class ReindexEngine:
         self._leaders = leaders
         self._cancelled = False
         self._done_event = asyncio.Event()
-        self._dataimport_path = f"{config.handler}"
+        self._error: str | None = None
         self.failed_ids: list[tuple[str, str]] = []
         self._started_at: float | None = None
         self._finished_at: float | None = None
-        self._samples: deque[tuple[float, int]] = deque(maxlen=RATE_SAMPLES)
+        self._samples: deque[tuple[float, int, int]] = deque(maxlen=RATE_SAMPLES)
 
         # Build target states from shard_map
         self._target_states: list[TargetShardState] = []
@@ -228,9 +245,7 @@ class ReindexEngine:
             for shard in source_shards_for_target:
                 self._source_shard_objects[shard.name] = shard
                 source_states.append(SourceShardState(name=shard.name))
-            self._target_states.append(
-                TargetShardState(name=target_name, source_shards=source_states)
-            )
+            self._target_states.append(TargetShardState(name=target_name, source_shards=source_states))
 
     @property
     def label(self) -> str:
@@ -259,33 +274,35 @@ class ReindexEngine:
 
     def get_summary(self) -> ReindexSummary:
         completed = sum(1 for t in self._target_states if t.status == "done")
-        failed = sum(1 for t in self._target_states if t.status == "failed")
         running = sum(1 for t in self._target_states if t.status == "running")
         pending = sum(1 for t in self._target_states if t.status == "pending")
         total_docs = self._processed()
-        total_expected = sum(s.docs_expected for s in self._source_states())
-        total_failed = sum(s.docs_failed for s in self._source_states())
+        sources = self._source_states()
+        total_expected = sum(s.docs_expected for s in sources)
+        total_failed = sum(s.docs_failed for s in sources)
+        total_fetched = sum(s.docs_fetched for s in sources)
         rate = self._rate()
         if self.is_done:
             eta = 0.0
-        elif rate > 0:
-            eta = max(0, total_expected - total_docs - total_failed) / rate
+        elif total_expected > total_fetched and (read_rate := self._rate(fetched=True)) > 0:
+            eta = (total_expected - total_fetched) / read_rate
         else:
             eta = None
-        failures = [
-            (t.name, t.error or "Unknown error")
-            for t in self._target_states
-            if t.status == "failed"
-        ]
+        failures = [(t.name, t.error or "Unknown error") for t in self._target_states if t.status == "failed"]
+        if self._error:
+            failures.append((self.target_collection, self._error))
         return ReindexSummary(
             total_targets=len(self._target_states),
             completed_targets=completed,
-            failed_targets=failed,
+            failed_targets=len(failures),
             running_targets=running,
             pending_targets=pending,
             total_docs_processed=total_docs,
             failures=failures,
             total_docs_expected=total_expected,
+            total_docs_fetched=total_fetched,
+            retries=sum(s.retries for s in sources),
+            update_requests=sum(s.update_requests for s in sources),
             total_docs_failed=total_failed,
             docs_per_second=rate,
             eta_seconds=eta,
@@ -293,7 +310,7 @@ class ReindexEngine:
         )
 
     def sample(self) -> None:
-        self._samples.append((time.monotonic(), self._processed()))
+        self._samples.append((time.monotonic(), self._processed(), sum(s.docs_fetched for s in self._source_states())))
 
     def rate_history(self) -> list[float]:
         points = list(self._samples)
@@ -308,7 +325,7 @@ class ReindexEngine:
             return 0.0
         return (self._finished_at or time.monotonic()) - self._started_at
 
-    def _rate(self) -> float:
+    def _rate(self, *, fetched: bool = False) -> float:
         if self.is_done:
             elapsed = self._elapsed()
             return self._processed() / elapsed if elapsed > 0 else 0.0
@@ -316,7 +333,8 @@ class ReindexEngine:
         recent = [point for point in self._samples if point[0] >= now - RATE_WINDOW_SECONDS]
         if len(recent) < 2 or recent[-1][0] <= recent[0][0]:
             return 0.0
-        return (recent[-1][1] - recent[0][1]) / (recent[-1][0] - recent[0][0])
+        index = 2 if fetched else 1
+        return (recent[-1][index] - recent[0][index]) / (recent[-1][0] - recent[0][0])
 
     def request_cancel(self) -> None:
         self._cancelled = True
@@ -327,147 +345,165 @@ class ReindexEngine:
 
     async def run(self) -> None:
         self._started_at = time.monotonic()
+        self.sample()
         try:
+            if not self._config.source_params:
+                # Fail before cleaning if any selected source shard has no active replica.
+                for shard in self._source_shard_objects.values():
+                    _source_replica(shard)
             if self._config.max_docs is not None:
-                await self._assign_quotas()
-            await asyncio.gather(
-                *(self._run_target(target) for target in self._target_states)
-            )
+                await self._assign_quotas(self._config.max_docs)
+
+            # Let the handler validate the first job (including jq) before it cleans.
+            # No other writer may start until that job has finished.
+            if self._config.clean:
+                target, source = next((t, s) for t in self._target_states for s in t.source_shards if s.max_docs != 0)
+                await self._run_source(target, source, clean=True)
+                if target.status == "failed":
+                    return
+            await asyncio.gather(*(self._run_target(target) for target in self._target_states))
+
+            if self._cancelled or any(t.status != "done" for t in self._target_states):
+                return
+            # A single import commits in the handler. Parallel jobs share one final commit.
+            if self._config.optimize or (self._config.commit and len(self._source_shard_objects) > 1):
+                action = "optimize" if self._config.optimize else "commit"
+                leader = self._leaders[self._target_states[0].name]
+                await send_request(
+                    leader.base_url, f"/{self.target_collection}/update", method="POST", json_body={action: {}}
+                )
+        except (ClientError, OSError, SolrException, RuntimeError, ValueError, KeyError) as exc:
+            self._error = str(exc)
         finally:
             self._finished_at = time.monotonic()
             self._done_event.set()
 
-    async def _assign_quotas(self) -> None:
-        states = {s.name: s for t in self._target_states for s in t.source_shards}
-        if self._config.source_params:
-            share, extra = divmod(self._config.max_docs, len(states))
-            for index, state in enumerate(states.values()):
+    async def _assign_quotas(self, limit: int) -> None:
+        states = self._source_states()
+        if len(states) == 1 or self._config.source_params:
+            share, extra = divmod(limit, len(states))
+            for index, state in enumerate(states):
                 state.max_docs = share + (1 if index < extra else 0)
             return
-        for name, state in states.items():
-            replica = _source_replica(self._source_shard_objects[name])
-            state.doc_count = await _get_shard_doc_count(replica, self._config.fq) if replica else 0
-        quotas = split_quota(self._config.max_docs, {n: s.doc_count or 0 for n, s in states.items()})
-        for name, quota in quotas.items():
-            states[name].max_docs = quota
+        for state in states:
+            replica = _source_replica(self._source_shard_objects[state.name])
+            state.doc_count = await _get_shard_doc_count(replica, self._config)
+        quotas = split_quota(limit, {s.name: s.doc_count for s in states})
+        for state in states:
+            state.max_docs = quotas[state.name]
+        if self._config.clean and not any(quotas.values()):
+            states[0].max_docs = limit
 
     async def _run_target(self, target: TargetShardState) -> None:
-        if self._cancelled:
-            return
-
-        target.status = "running"
-        target.started_at = time.monotonic()
-
-        leader = self._leaders.get(target.name)
-        if not leader or not leader.base_url:
-            target.status = "failed"
-            target.error = f"No leader with a base URL found for target shard {target.name}"
-            target.completed_at = time.monotonic()
-            return
-
-        fq_param = ",".join(self._config.fq) if self._config.fq else None
-
-        for source_state in target.source_shards:
-            if self._cancelled:
-                target.status = "failed"
-                target.error = "Cancelled"
-                target.completed_at = time.monotonic()
+        for source in target.source_shards:
+            if source.status == "done" or source.max_docs == 0:
+                source.status = "done"
+                continue
+            await self._run_source(target, source)
+            if target.status == "failed":
                 return
-
-            target.current_source = source_state.name
-            source_state.status = "running"
-
-            try:
-                if source_state.name in self._config.source_params:
-                    if source_state.max_docs == 0:
-                        source_state.status = "done"
-                        continue
-                    params = self._base_params(source_state)
-                    params.update(self._config.source_params[source_state.name])
-                    await send_request(leader.base_url, f'/{leader.core}{self._dataimport_path}', params=params)
-                    await self._poll_dataimport(source_state, leader.base_url, f'/{leader.core}{self._dataimport_path}')
-                    source_state.status = "done"
-                    continue
-
-                source_replica = _source_replica(self._source_shard_objects[source_state.name])
-                if not source_replica or not source_replica.base_url or not source_replica.core:
-                    raise RuntimeError(f"No usable replica found for source shard {source_state.name}")
-
-                if source_state.doc_count is None:
-                    source_state.doc_count = await _get_shard_doc_count(source_replica, self._config.fq)
-                if source_state.max_docs == 0:
-                    source_state.status = "done"
-                    continue
-
-                source_core_url = (
-                    get_host_with_scheme(source_replica.base_url, "http").rstrip("/")
-                    + f"/{source_replica.core}"
-                )
-                source_core_url = _with_basic_auth(source_core_url)
-
-                params = self._base_params(source_state)
-                params.update({
-                    Param.URL: source_core_url,
-                    Param.REQUEST_HANDLER: self._config.qt,
-                    Param.FIELD_LIST: self._config.fl,
-                    Param.SORT: self._config.sort,
-                })
-                if fq_param:
-                    params[Param.FILTERS] = fq_param
-
-                await send_request(leader.base_url, f'/{leader.core}{self._dataimport_path}', params=params)
-                await self._poll_dataimport(source_state, leader.base_url, f'/{leader.core}{self._dataimport_path}')
-
-                source_state.status = "done"
-
-            except Exception as e:
-                source_state.status = "failed"
-                source_state.error = str(e)
-                target.status = "failed"
-                target.error = f"Source {source_state.name}: {e}"
-                target.completed_at = time.monotonic()
-                return
-
         target.status = "done"
         target.current_source = None
         target.completed_at = time.monotonic()
 
-    def _base_params(self, source_state: SourceShardState) -> dict:
+    async def _run_source(self, target: TargetShardState, source: SourceShardState, *, clean: bool = False) -> None:
+        target.status = "running"
+        target.started_at = target.started_at or time.monotonic()
+        target.current_source = source.name
+        source.status = "running"
+        try:
+            if self._cancelled:
+                raise RuntimeError("Cancelled")
+            leader = self._leaders.get(target.name)
+            if not leader or not leader.base_url or not leader.core:
+                raise RuntimeError(f"No usable leader for target shard {target.name}")
+            path = f"/{leader.core}{self._config.handler}"
+            start = await send_request(
+                leader.base_url, path, method="POST", form_body=self._import_params(source, clean)
+            )
+            if start.get(Response.IMPORT_RESPONSE) == BUSY_RESPONSE:
+                raise RuntimeError("Another import is already running on this core")
+            await self._poll_dataimport(source, leader.base_url, path, start)
+            source.status = "done"
+        except Exception as exc:
+            source.status = "failed"
+            source.error = str(exc)
+            target.status = "failed"
+            target.error = f"Source {source.name}: {exc}"
+            target.completed_at = time.monotonic()
+
+    def _import_params(self, source: SourceShardState, clean: bool) -> dict:
+        config = self._config
         params = {
-            **command(Command.FULL_IMPORT),
-            Param.CLEAN: "false",
-            Param.COMMIT: str(self._config.commit).lower(),
-            Param.OPTIMIZE: str(self._config.optimize).lower(),
-            Param.TIMEOUT: self._config.timeout,
+            **command(config.command),
+            Param.CLEAN: str(clean).lower(),
+            Param.COMMIT: str(config.commit and not config.optimize and len(self._source_shard_objects) == 1).lower(),
+            **config.extra_params,
         }
-        if self._config.rows is not None:
-            params[Param.PAGE_SIZE] = self._config.rows
-        params.update(self._config.extra_params)
-        if source_state.max_docs is not None:
-            params[Param.MAX_DOCS] = source_state.max_docs
+        if config.rows is not None:
+            params[Param.PAGE_SIZE] = config.rows
+        if source.max_docs is not None:
+            params[Param.MAX_DOCS] = source.max_docs
+        if source.name in config.source_params:
+            params.update(config.source_params[source.name])
+        else:
+            replica = _source_replica(self._source_shard_objects[source.name])
+            url = replica.base_url.rstrip("/") + "/" + replica.core
+            params[Param.URL] = _with_basic_auth(url if "://" in url else "http://" + url)
+
+        if Param.PARQUET not in params:
+            options = {
+                Param.REQUEST_HANDLER: config.qt,
+                Param.FIELD_LIST: config.fl,
+                Param.SORT: config.sort,
+                Param.QUERY: config.query,
+                Param.TIMEOUT: config.timeout,
+                Param.SOURCE_UNIQUE_KEY: config.source_unique_key,
+            }
+            params.update({name: value for name, value in options.items() if value is not None})
+            if config.fq:
+                params[Param.FILTER] = config.fq
+            if config.source_nested is not None:
+                params[Param.SOURCE_NESTED] = str(config.source_nested).lower()
+            if config.include_stored_fields:
+                params[Param.INCLUDE_STORED_FIELDS] = "true"
         return params
 
-    async def _poll_dataimport(
-        self, source: SourceShardState, base_url: str, path: str
-    ) -> None:
+    async def _poll_dataimport(self, source: SourceShardState, base_url: str, path: str, start: dict) -> None:
+        stat = start if _progress(start) else await send_request(base_url, path, params=command(Command.STATUS))
+        started_at = _progress(stat).get(Progress.STARTED_AT)
         while True:
             if self._cancelled:
-                return
-            stat = await send_request(base_url, path, params=command(Command.STATUS))
-            source.docs_processed, source.docs_total, status = _parse_status(stat)
+                raise RuntimeError("Stopped monitoring import")
             progress = _progress(stat)
+            if started_at and started_at != progress.get(Progress.STARTED_AT):
+                raise RuntimeError("Import was replaced or lost on the target core")
+            source.docs_processed, source.docs_total, status = _parse_status(stat)
             source.docs_failed = int(progress.get(Progress.FAILED) or 0)
+            source.docs_fetched = int(progress.get(Progress.FETCHED, source.docs_processed + source.docs_failed))
+            source.retries = int(progress.get(Progress.RETRIES) or 0)
+            source.update_requests = int(progress.get(Progress.UPDATE_REQUESTS) or 0)
             if status != BUSY:
                 break
             await asyncio.sleep(self._get_poll_interval())
+            stat = await send_request(base_url, path, params=command(Command.STATUS))
+
         state = progress.get(Progress.STATE)
-        if state in UNSUCCESSFUL_STATES:
-            raise RuntimeError(progress.get(Progress.ERROR) or f"import {state.lower()}")
-        if source.docs_failed:
+        if source.docs_failed or state == "COMPLETED_WITH_FAILURES":
             failed = await send_request(base_url, path, params=command(Command.FAILED))
+            if started_at and started_at != _progress(failed).get(Progress.STARTED_AT):
+                raise RuntimeError("Import was replaced before failed IDs could be retrieved")
             self.failed_ids.extend(
-                (str(failure.get("id")), str(failure.get("reason"))) for failure in failed.get(Response.FAILED, [])
+                (str(item.get("id")), str(item.get("reason"))) for item in failed.get(Response.FAILED, [])
             )
+        if status != "idle":
+            raise RuntimeError(f"Unexpected import status: {status}")
+        if state == "COMPLETED_WITH_FAILURES" and source.docs_failed:
+            return  # Report rejected rows after the remaining source jobs finish.
+        if progress and state != "COMPLETED":
+            raise RuntimeError(progress.get(Progress.ERROR) or f"import {str(state).lower()}")
+        if not progress and Response.STATUS_MESSAGES not in stat:
+            raise RuntimeError("Missing import status on the target core")
 
     def _get_poll_interval(self) -> float:
         running = sum(1 for t in self._target_states if t.status == "running")
